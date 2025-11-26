@@ -1,0 +1,433 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <title>Three.js 手势交互粒子系统</title>
+    <style>
+        body { margin: 0; overflow: hidden; background: #000; font-family: 'Segoe UI', sans-serif; }
+        canvas { display: block; }
+        
+        /* 摄像头视频隐藏，只用于计算 */
+        #video-input { display: none; }
+
+        /* UI 面板设计 */
+        #ui-panel {
+            position: absolute;
+            top: 20px;
+            right: 20px;
+            width: 280px;
+            background: rgba(20, 20, 35, 0.85);
+            backdrop-filter: blur(10px);
+            padding: 20px;
+            border-radius: 12px;
+            border: 1px solid rgba(255, 255, 255, 0.1);
+            color: white;
+            z-index: 10;
+            box-shadow: 0 8px 32px rgba(0,0,0,0.3);
+            transition: opacity 0.3s;
+        }
+
+        h2 { margin: 0 0 15px 0; font-size: 18px; font-weight: 500; letter-spacing: 1px; }
+
+        .control-group { margin-bottom: 15px; }
+        label { display: block; margin-bottom: 8px; font-size: 14px; color: #ccc; }
+
+        /* 自定义选择器 */
+        select, input[type="color"] {
+            width: 100%;
+            padding: 8px;
+            background: rgba(255, 255, 255, 0.1);
+            border: 1px solid rgba(255, 255, 255, 0.2);
+            border-radius: 6px;
+            color: white;
+            outline: none;
+            cursor: pointer;
+        }
+        option { background: #333; }
+
+        /* 状态指示器 */
+        #status {
+            font-size: 12px;
+            color: #ff4757;
+            margin-top: 10px;
+        }
+        #status.active { color: #2ed573; }
+
+        /* 全屏按钮 */
+        #fullscreen-btn {
+            position: absolute;
+            bottom: 20px;
+            right: 20px;
+            padding: 10px 20px;
+            background: rgba(255, 255, 255, 0.1);
+            border: 1px solid rgba(255, 255, 255, 0.2);
+            color: white;
+            border-radius: 30px;
+            cursor: pointer;
+            backdrop-filter: blur(5px);
+            transition: all 0.3s;
+        }
+        #fullscreen-btn:hover { background: rgba(255, 255, 255, 0.25); }
+
+        /* 手势提示 */
+        #gesture-hint {
+            position: absolute;
+            bottom: 20px;
+            left: 50%;
+            transform: translateX(-50%);
+            color: rgba(255,255,255,0.6);
+            font-size: 14px;
+            pointer-events: none;
+        }
+    </style>
+
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/control_utils/control_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+</head>
+<body>
+
+    <video id="video-input"></video>
+
+    <div id="ui-panel">
+        <h2>粒子控制台</h2>
+        
+        <div class="control-group">
+            <label>模型形状 (Shape)</label>
+            <select id="shape-select">
+                <option value="heart">❤️ 爱心 (Heart)</option>
+                <option value="saturn">🪐 土星 (Saturn)</option>
+                <option value="flower">🌸 花朵 (Flower)</option>
+                <option value="fireworks">🎆 烟花 (Fireworks)</option>
+                <option value="sphere">🔮 球体/模拟佛珠 (Sphere)</option>
+            </select>
+        </div>
+
+        <div class="control-group">
+            <label>粒子颜色 (Color)</label>
+            <input type="color" id="color-picker" value="#00ffff">
+        </div>
+
+        <div id="status">等待摄像头授权...</div>
+    </div>
+
+    <div id="gesture-hint">双手合拢/张开以控制粒子扩散</div>
+    <button id="fullscreen-btn">⛶ 全屏模式</button>
+
+    <script>
+        // --- 1. Three.js 场景初始化 ---
+        const scene = new THREE.Scene();
+        // 添加一点迷雾效果
+        scene.fog = new THREE.FogExp2(0x000000, 0.002);
+
+        const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
+        camera.position.z = 30;
+
+        const renderer = new THREE.WebGLRenderer({ antialias: true });
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        renderer.setPixelRatio(window.devicePixelRatio);
+        document.body.appendChild(renderer.domElement);
+
+        // --- 2. 粒子系统核心逻辑 ---
+        const particleCount = 15000;
+        const geometry = new THREE.BufferGeometry();
+        const positions = new Float32Array(particleCount * 3);
+        const targetPositions = new Float32Array(particleCount * 3); // 存储目标形状的位置
+        
+        // 初始化位置（随机分布）
+        for(let i = 0; i < particleCount * 3; i++) {
+            positions[i] = (Math.random() - 0.5) * 100;
+            targetPositions[i] = positions[i];
+        }
+
+        geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+
+        // 粒子材质
+        const material = new THREE.PointsMaterial({
+            color: 0x00ffff,
+            size: 0.15,
+            transparent: true,
+            opacity: 0.8,
+            blending: THREE.AdditiveBlending
+        });
+
+        const particles = new THREE.Points(geometry, material);
+        scene.add(particles);
+
+        // --- 3. 形状生成算法 ---
+        
+        function getPointOnHeart(t) {
+            // 心形参数方程
+            const x = 16 * Math.pow(Math.sin(t), 3);
+            const y = 13 * Math.cos(t) - 5 * Math.cos(2*t) - 2 * Math.cos(3*t) - Math.cos(4*t);
+            const z = (Math.random() - 0.5) * 5; // 给一点厚度
+            return { x: x * 0.5, y: y * 0.5, z: z };
+        }
+
+        function getPointOnSphere(u, v, r) {
+            const x = r * Math.sin(u) * Math.cos(v);
+            const y = r * Math.sin(u) * Math.sin(v);
+            const z = r * Math.cos(u);
+            return {x, y, z};
+        }
+
+        function getPointOnSaturn(i, total) {
+            // 70% 粒子做球体，30% 做光环
+            if (Math.random() > 0.3) {
+                const u = Math.random() * Math.PI * 2;
+                const v = Math.random() * Math.PI;
+                return getPointOnSphere(v, u, 6);
+            } else {
+                const angle = Math.random() * Math.PI * 2;
+                const r = 10 + Math.random() * 4; // 光环半径
+                return { x: Math.cos(angle) * r, y: (Math.random()-0.5), z: Math.sin(angle) * r };
+            }
+        }
+
+        function getPointOnFlower(t) {
+            // 玫瑰曲线模拟
+            const k = 4; // 花瓣数
+            const r = 10 * Math.cos(k * t);
+            const x = r * Math.cos(t);
+            const y = r * Math.sin(t);
+            const z = (Math.random() - 0.5) * 5 * (Math.abs(r)/10); // 花心厚，边缘薄
+            return { x, y, z };
+        }
+
+        function updateShape(shapeType) {
+            for (let i = 0; i < particleCount; i++) {
+ ￼
+Wormhole
+￼
+1 个文件
+￼
+下载文件
+￼￼
+3d.html
+14.2 kB
+分享这个文件
+￼￼
+复制链接
+通过电子邮件发送
+￼
+展示二维码
+链接过期时间：22小时后
+
+￼举报
+￼删除
+一个文件已抵达！
+Wormhole 让你能以端到端加密和自动过期链接的方式分享文件。
+
+为什么我们要做这个
+常见问答
+路线图
+安全
+法律法规
+Twitter
+Discord
+Protected by Socket
+￼
+简体中文
+3d.html
+￼
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <title>Three.js 手势交互粒子系统</title>
+    <style>
+        body { margin: 0; overflow: hidden; background: #000; font-family: 'Segoe UI', sans-serif; }
+        canvas { display: block; }
+        
+        /* 摄像头视频隐藏，只用于计算 */
+        #video-input { display: none; }
+
+        /* UI 面板设计 */
+        #ui-panel {
+            position: absolute;
+            top: 20px;
+            right: 20px;
+            width: 280px;
+            background: rgba(20, 20, 35, 0.85);
+            backdrop-filter: blur(10px);
+            padding: 20px;
+            border-radius: 12px;
+            border: 1px solid rgba(255, 255, 255, 0.1);
+            color: white;
+            z-index: 10;
+            box-shadow: 0 8px 32px rgba(0,0,0,0.3);
+            transition: opacity 0.3s;
+        }
+
+        h2 { margin: 0 0 15px 0; font-size: 18px; font-weight: 500; letter-spacing: 1px; }
+
+        .control-group { margin-bottom: 15px; }
+        label { display: block; margin-bottom: 8px; font-size: 14px; color: #ccc; }
+
+        /* 自定义选择器 */
+        select, input[type="color"] {
+            width: 100%;
+            padding: 8px;
+            background: rgba(255, 255, 255, 0.1);
+            border: 1px solid rgba(255, 255, 255, 0.2);
+            border-radius: 6px;
+            color: white;
+            outline: none;
+            cursor: pointer;
+        }
+        option { background: #333; }
+
+        /* 状态指示器 */
+        #status {
+            font-size: 12px;
+            color: #ff4757;
+            margin-top: 10px;
+        }
+        #status.active { color: #2ed573; }
+
+        /* 全屏按钮 */
+        #fullscreen-btn {
+            position: absolute;
+            bottom: 20px;
+            right: 20px;
+            padding: 10px 20px;
+            background: rgba(255, 255, 255, 0.1);
+            border: 1px solid rgba(255, 255, 255, 0.2);
+            color: white;
+            border-radius: 30px;
+            cursor: pointer;
+            backdrop-filter: blur(5px);
+            transition: all 0.3s;
+        }
+        #fullscreen-btn:hover { background: rgba(255, 255, 255, 0.25); }
+
+        /* 手势提示 */
+        #gesture-hint {
+            position: absolute;
+            bottom: 20px;
+            left: 50%;
+            transform: translateX(-50%);
+            color: rgba(255,255,255,0.6);
+            font-size: 14px;
+            pointer-events: none;
+        }
+    </style>
+
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/control_utils/control_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+</head>
+<body>
+
+    <video id="video-input"></video>
+
+    <div id="ui-panel">
+        <h2>粒子控制台</h2>
+        
+        <div class="control-group">
+            <label>模型形状 (Shape)</label>
+            <select id="shape-select">
+                <option value="heart">❤️ 爱心 (Heart)</option>
+                <option value="saturn">🪐 土星 (Saturn)</option>
+                <option value="flower">🌸 花朵 (Flower)</option>
+                <option value="fireworks">🎆 烟花 (Fireworks)</option>
+                <option value="sphere">🔮 球体/模拟佛珠 (Sphere)</option>
+            </select>
+        </div>
+
+        <div class="control-group">
+            <label>粒子颜色 (Color)</label>
+            <input type="color" id="color-picker" value="#00ffff">
+        </div>
+
+        <div id="status">等待摄像头授权...</div>
+    </div>
+
+    <div id="gesture-hint">双手合拢/张开以控制粒子扩散</div>
+    <button id="fullscreen-btn">⛶ 全屏模式</button>
+
+    <script>
+        // --- 1. Three.js 场景初始化 ---
+        const scene = new THREE.Scene();
+        // 添加一点迷雾效果
+        scene.fog = new THREE.FogExp2(0x000000, 0.002);
+
+        const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
+        camera.position.z = 30;
+
+        const renderer = new THREE.WebGLRenderer({ antialias: true });
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        renderer.setPixelRatio(window.devicePixelRatio);
+        document.body.appendChild(renderer.domElement);
+
+        // --- 2. 粒子系统核心逻辑 ---
+        const particleCount = 15000;
+        const geometry = new THREE.BufferGeometry();
+        const positions = new Float32Array(particleCount * 3);
+        const targetPositions = new Float32Array(particleCount * 3); // 存储目标形状的位置
+        
+        // 初始化位置（随机分布）
+        for(let i = 0; i < particleCount * 3; i++) {
+            positions[i] = (Math.random() - 0.5) * 100;
+            targetPositions[i] = positions[i];
+        }
+
+        geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+
+        // 粒子材质
+        const material = new THREE.PointsMaterial({
+            color: 0x00ffff,
+            size: 0.15,
+            transparent: true,
+            opacity: 0.8,
+            blending: THREE.AdditiveBlending
+        });
+
+        const particles = new THREE.Points(geometry, material);
+        scene.add(particles);
+
+        // --- 3. 形状生成算法 ---
+        
+        function getPointOnHeart(t) {
+            // 心形参数方程
+            const x = 16 * Math.pow(Math.sin(t), 3);
+            const y = 13 * Math.cos(t) - 5 * Math.cos(2*t) - 2 * Math.cos(3*t) - Math.cos(4*t);
+            const z = (Math.random() - 0.5) * 5; // 给一点厚度
+            return { x: x * 0.5, y: y * 0.5, z: z };
+        }
+
+        function getPointOnSphere(u, v, r) {
+            const x = r * Math.sin(u) * Math.cos(v);
+            const y = r * Math.sin(u) * Math.sin(v);
+            const z = r * Math.cos(u);
+            return {x, y, z};
+        }
+
+        function getPointOnSaturn(i, total) {
+            // 70% 粒子做球体，30% 做光环
+            if (Math.random() > 0.3) {
+                const u = Math.random() * Math.PI * 2;
+                const v = Math.random() * Math.PI;
+                return getPointOnSphere(v, u, 6);
+            } else {
+                const angle = Math.random() * Math.PI * 2;
+                const r = 10 + Math.random() * 4; // 光环半径
+                return { x: Math.cos(angle) * r, y: (Math.random()-0.5), z: Math.sin(angle) * r };
+            }
+        }
+
+        function getPointOnFlower(t) {
+            // 玫瑰曲线模拟
+            const k = 4; // 花瓣数
+            const r = 10 * Math.cos(k * t);
+            const x = r * Math.cos(t);
+            const y = r * Math.sin(t);
+            const z = (Math.random() - 0.5) * 5 * (Math.abs(r)/10); // 花心厚，边缘薄
+            return { x, y, z };
+        }
+
+        function updateShape(shapeType) {
+            for (let i = 0; i < particleCount; i++) {
+ 
